@@ -1,0 +1,124 @@
+version: "3.9"
+
+services:
+  # -------------------------
+  # Redis
+  # -------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    networks:
+      - ticket-net
+
+  # -------------------------
+  # Identity Service
+  # -------------------------
+  identity-service:
+    build: ./services/identity-service
+    container_name: identity-service
+    env_file:
+      - ./services/identity-service/.env
+    expose:
+      - "3000"
+    depends_on:
+      - redis
+    networks:
+      - ticket-net
+
+  # -------------------------
+  # Event Service
+  # -------------------------
+  event-service:
+    build: ./services/event-service
+    container_name: event-service
+    env_file:
+      - ./services/event-service/.env
+    expose:
+      - "3001"
+    depends_on:
+      - identity-service
+    networks:
+      - ticket-net
+
+  # -------------------------
+  # Booking Service
+  # -------------------------
+  booking-service:
+    build: ./services/booking-service
+    container_name: booking-service
+    env_file:
+      - ./services/booking-service/.env
+    expose:
+      - "3002"
+    depends_on:
+      - identity-service
+      - event-service
+      - redis
+    networks:
+      - ticket-net
+
+  # -------------------------
+  # Payment Service
+  # -------------------------
+  payment-service:
+    build: ./services/payment-service
+    container_name: payment-service
+    env_file:
+      - ./services/payment-service/.env
+    expose:
+      - "3003"
+    depends_on:
+      - booking-service
+    networks:
+      - ticket-net
+
+  # -------------------------
+  # Notification Service
+  # -------------------------
+  notification-service:
+    build: ./services/notification-service
+    container_name: notification-service
+    env_file:
+      - ./services/notification-service/.env
+    expose:
+      - "3004"
+    depends_on:
+      - redis
+    networks:
+      - ticket-net
+
+  # -------------------------
+  # API Gateway (ONLY BACKEND ENTRY)
+  # -------------------------
+  api-gateway:
+    build: ./services/api-gateway
+    container_name: api-gateway
+    env_file:
+      - ./services/api-gateway/.env
+    ports:
+      - "8080:8080"
+    depends_on:
+      - identity-service
+      - event-service
+      - booking-service
+      - payment-service
+      - notification-service
+    networks:
+      - ticket-net
+
+  # -------------------------
+  # Frontend (PUBLIC)
+  # -------------------------
+  frontend:
+    build: ./frontend
+    container_name: frontend
+    ports:
+      - "5173:5173"
+    depends_on:
+      - api-gateway
+    networks:
+      - ticket-net
+
+networks:
+  ticket-net:
+    driver: bridge

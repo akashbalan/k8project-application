@@ -1,0 +1,217 @@
+// services/payment-service/src/controllers/payment.controller.js (UPDATED for Cashfree)
+const { Cashfree } = require('cashfree-pg');
+
+const axios = require('axios');
+const crypto = require('crypto');
+const Payment = require('../models/payment.model');
+// The official Cashfree SDK is used for cleaner API calls
+// const { Cashfree } = require('cashfree-sdk'); 
+// const { Cashfree } = require('cashfree-pg');
+
+
+// Base URL depends on the environment
+const CASHFREE_BASE_URL = process.env.CASHFREE_ENV === 'PROD' 
+    ? 'https://api.cashfree.com/pg' 
+    : 'https://sandbox.cashfree.com/pg';
+
+const BOOKING_API_URL = process.env.BOOKING_API_URL;
+
+// const initializeCashfree = () => {
+//     Cashfree.XClientId = process.env.CASHFREE_APP_ID;
+//     Cashfree.XClientSecret = process.env.CASHFREE_SECRET_KEY;
+//     Cashfree.XEnvironment = process.env.CASHFREE_ENV === 'PROD' ? 'PRODUCTION' : 'SANDBOX';
+// };
+// Cashfree.PGConfig = {
+//   appId: process.env.CASHFREE_APP_ID,
+//   secretKey: process.env.CASHFREE_SECRET_KEY,
+//   environment:
+//     process.env.CASHFREE_ENV === 'PROD'
+//       ? 'PRODUCTION'
+//       : 'SANDBOX'
+// };
+// console.log('Cashfree PG loaded:', !!Cashfree.PG);
+
+Cashfree.XClientId = process.env.CASHFREE_APP_ID;
+Cashfree.XClientSecret = process.env.CASHFREE_SECRET_KEY;
+// Cashfree.XEnvironment = process.env.CASHFREE_ENV === 'PROD' 
+//     ? Cashfree.Environment.PRODUCTION 
+//     : Cashfree.Environment.SANDBOX;
+Cashfree.XEnvironment = process.env.CASHFREE_ENV === 'PROD' 
+    ? "PRODUCTION" 
+    : "SANDBOX";
+/**
+ * 1. Creates a Cashfree Order ID for a pending booking.
+ */
+const createCashfreeOrder = async (req, res) => {
+    // initializeCashfree();
+
+    // REMOVED 'amount' from req.body. We do not trust the client.
+    const { booking_id, currency = 'INR', customer_phone } = req.body;
+    const user_id = req.user.id;
+    const user_email = req.user.email; // Assuming email is available on req.user
+    // Use phone from body, or fallback to user object if it exists
+    const phone = customer_phone || req.user.phone;
+
+    if (!booking_id || !phone) {
+        return res.status(400).json({ msg: 'Missing required fields: booking_id or customer_phone.' });
+    }
+    
+    let amountStr;
+    let amount;
+
+    try {
+        // --- Step 0: Fetch Booking Details from Booking Service (Source of Truth) ---
+        const bookingResponse = await axios.get(`${BOOKING_API_URL}/${booking_id}`);
+        const booking = bookingResponse.data;
+
+        // Security Check: Ensure the user paying is the one who made the booking
+        if (booking.user_id !== user_id) {
+            return res.status(403).json({ msg: 'Unauthorized: You can only pay for your own bookings.' });
+        }
+
+        amount = booking.total_price;
+        amountStr = parseFloat(amount).toFixed(2);
+
+    } catch (error) {
+        console.error('Error fetching booking details:', error.message);
+        return res.status(400).json({ msg: 'Invalid booking ID or Booking Service unavailable.' });
+    }
+    
+    // Generate a unique order ID for Cashfree (using booking ID prefix)
+    const cf_order_id = `ORDER_${booking_id.toUpperCase()}_${Date.now()}`;
+
+    try {
+        // --- Step 1: Create Cashfree Order using the SDK ---
+        const orderData = {
+            order_id: cf_order_id,
+            order_amount: amountStr,
+            order_currency: currency,
+            customer_details: {
+                customer_id: user_id,
+                customer_email: user_email || 'guest@example.com',
+                customer_phone: phone
+            },
+            // The URL Cashfree will redirect the client to after payment
+            order_meta: {
+                return_url: `http://localhost:8080/api/v1/payments/cashfree-return?order_id=${cf_order_id}`
+            },
+            // Store booking ID for internal reconciliation
+            order_tags: {
+                booking_id: booking_id 
+            }
+        };
+
+        // const response = await Cashfree.PG.Order.create(orderData);
+        // const response = await Cashfree.PGCreateOrder(orderData);
+        // const response = await Cashfree.PGFetchCreateOrder("2023-08-01",orderData);
+        const response = await Cashfree.PGCreateOrder("2023-08-01", orderData);
+
+        const order = response.data;
+        
+        if (response.status !== 200 || !order.cf_order_id) {
+            console.error('Cashfree Order Creation Failed:', order.message);
+            return res.status(500).json({ msg: 'Cashfree order creation failed.', details: order.message });
+        }
+
+        // --- Step 2: Record PENDING Order in Payment Service DB ---
+        const newPayment = new Payment({
+            booking_id: booking_id,
+            amount: amount,
+            cashfree_order_id: order.cf_order_id, // Store Cashfree's Order ID here
+            status: 'pending' 
+        });
+        await newPayment.save();
+
+        // --- Step 3: Send back the necessary details for client payment ---
+        res.status(201).json({
+            msg: 'Cashfree Order created. Proceed to payment gateway.',
+            order_id: order.order_id,
+            cf_order_id: order.cf_order_id,
+            payment_session_id: order.payment_session_id, // Key for client SDK integration
+            amount: amountStr
+        });
+
+    } catch (error) {
+        console.error('Error creating Cashfree Order:', error.response ? error.response.data : error.message);
+        res.status(500).json({ msg: 'Server error during Cashfree order creation.' });
+    }
+};
+
+/**
+ * 2. Final verification using Cashfree's Order Status API.
+ * This is typically triggered by a webhook or a redirect URL call.
+ */
+const verifyPaymentStatus = async (req, res) => {
+    // initializeCashfree();
+
+    // The Cashfree order ID comes either from the webhook body or the client redirect query
+    const cf_order_id = req.body.cf_order_id || req.query.order_id; 
+
+    if (!cf_order_id) {
+        return res.status(400).json({ msg: 'Missing Cashfree order ID for verification.' });
+    }
+    
+    try {
+        // --- Step 1: Query Cashfree API for Final Status ---
+        // const response = await Cashfree.PG.Order.getOrderDetails({ order_id: cf_order_id });
+        // const response = await Cashfree.PGFetchOrder({ order_id: cf_order_id });
+        // const response = await Cashfree.PGFetchOrder("2023-08-01",{ order_id: cf_order_id });    
+        const response = await Cashfree.PGFetchOrder("2023-08-01", cf_order_id);
+
+        const orderDetails = response.data;
+
+        const paymentStatus = orderDetails.order_status;
+        const booking_id = orderDetails.order_tags.booking_id; 
+
+        // --- Step 2: Process the Final Status ---
+        if (paymentStatus === 'PAID') {
+            
+            // 2a. Update Payment Service record
+            await Payment.findOneAndUpdate(
+                { cashfree_order_id: cf_order_id },
+                { 
+                    status: 'succeeded',
+                    transaction_id: orderDetails.cf_payment_id // Store the actual Payment ID
+                }
+            );
+
+            // 2b. Inform Booking Service to CONFIRM the booking
+            try {
+                await axios.post(`${BOOKING_API_URL}/confirm`, {
+                    booking_id: booking_id,
+                    payment_intent_id: orderDetails.cf_payment_id
+                });
+            } catch (err) {
+                // Log critical error so admin can manually confirm booking or system can retry
+                console.error(`CRITICAL: Payment succeeded for Booking ${booking_id} but confirmation API failed:`, err.message);
+            }
+
+            const finalMsg = 'Payment successful and booking confirmed.';
+            
+            // If called via webhook/redirect, return a simple status or redirect page
+            if (req.query.order_id) {
+                 return res.send(`<html><body><h1>Success!</h1><p>${finalMsg}</p><p>Order ID: ${cf_order_id}</p></body></html>`);
+            }
+            return res.status(200).json({ msg: finalMsg, orderDetails });
+
+        } else if (paymentStatus === 'FAILED' || paymentStatus === 'USER_DROPPED') {
+            // Update local payment record to failed
+            await Payment.findOneAndUpdate({ cashfree_order_id: cf_order_id }, { status: 'failed' });
+            return res.status(400).json({ msg: `Payment failed or was dropped. Status: ${paymentStatus}` });
+        }
+        
+        // Return 202 if status is still PENDING (e.g., initial redirect)
+        return res.status(202).json({ msg: `Payment is still ${paymentStatus}. Verification pending.` });
+
+
+    } catch (error) {
+        console.error('Cashfree Verification Error:', error.response ? error.response.data : error.message);
+        res.status(500).json({ msg: 'Server error during payment verification.' });
+    }
+};
+
+
+module.exports = {
+    createCashfreeOrder,
+    verifyPaymentStatus
+};
